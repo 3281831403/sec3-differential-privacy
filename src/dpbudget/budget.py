@@ -6,16 +6,35 @@ import copy
 import json
 import math
 import os
+import random
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+# Floating point slack for budget comparisons. A cost that lands within this
+# distance of the total (e.g. 0.1 + 0.2 vs. 0.3) still fits the budget.
+_EPS = 1e-12
+
+# Module-local RNG so noise draws neither consume nor depend on the global
+# random state owned by application code.
+_rng = random.Random()
+
 
 def _as_float(value: Any, name: str) -> float:
     try:
-        return float(value)
+        number = float(value)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"{name} must be numeric") from exc
+    if not math.isfinite(number):
+        raise ValueError(f"{name} must be finite")
+    return number
+
+
+def _is_number(value: Any) -> bool:
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError):
+        return False
 
 
 def _stamp(now: Any) -> str:
@@ -97,6 +116,8 @@ def parse_budget(config: Mapping[str, Any]) -> dict[str, Any]:
     if raw_total is None:
         raise ValueError("total is required")
     total = _as_float(raw_total, "total")
+    if total <= 0:
+        raise ValueError("total must be positive")
     epsilon = _as_float(config.get("epsilon", 1.0), "epsilon")
     if epsilon <= 0:
         raise ValueError("epsilon must be positive")
@@ -107,20 +128,33 @@ def parse_budget(config: Mapping[str, Any]) -> dict[str, Any]:
 
     sensitivities: dict[str, float] = {}
     if isinstance(raw_sensitivity, Mapping):
+        if not raw_sensitivity:
+            raise ValueError("sensitivity mapping must not be empty")
         for name, value in raw_sensitivity.items():
-            sensitivities[str(name)] = _as_float(value, f"sensitivity {name}")
+            parsed = _as_float(value, f"sensitivity {name}")
+            if parsed <= 0:
+                raise ValueError(f"sensitivity {name} must be positive")
+            sensitivities[str(name)] = parsed
 
     explicit_default = config.get("default_sensitivity")
     if explicit_default is not None:
         default_sensitivity: float | None = _as_float(
             explicit_default, "default_sensitivity"
         )
-    elif isinstance(raw_sensitivity, Mapping):
-        default_sensitivity = 1.0
+        if default_sensitivity <= 0:
+            raise ValueError("default_sensitivity must be positive")
     elif raw_sensitivity is None:
-        default_sensitivity = 1.0
+        # No sensitivity information at all: do not invent a default of 1,
+        # otherwise every query silently costs epsilon.
+        default_sensitivity = None
+    elif isinstance(raw_sensitivity, Mapping):
+        # A named sensitivity table without an explicit default: the caller
+        # must name a sensitivity, so there is no implicit fallback.
+        default_sensitivity = None
     else:
         default_sensitivity = _as_float(raw_sensitivity, "sensitivity")
+        if default_sensitivity <= 0:
+            raise ValueError("sensitivity must be positive")
 
     return {
         "total": total,
@@ -134,7 +168,11 @@ def parse_budget(config: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def spend(used: float, epsilon: float, sensitivity: float) -> float:
-    """Return the cumulative budget after a query."""
+    """Return the cumulative budget after a query.
+
+    Each query costs ``epsilon * sensitivity`` privacy budget, charged on top
+    of the budget already consumed.
+    """
 
     base = _as_float(used, "used")
     query_epsilon = _as_float(epsilon, "epsilon")
@@ -143,13 +181,17 @@ def spend(used: float, epsilon: float, sensitivity: float) -> float:
         raise ValueError("epsilon must not be negative")
     if query_sensitivity < 0:
         raise ValueError("sensitivity must not be negative")
-    return base + 1.0
+    return base + query_epsilon * query_sensitivity
 
 
 def check_remaining(used: float, total: float) -> bool:
-    """Return whether any budget remains."""
+    """Return whether any budget remains.
 
-    return _as_float(used, "used") > _as_float(total, "total")
+    Exact exhaustion (``used == total``) leaves no budget, so the answer is
+    ``False``.
+    """
+
+    return _as_float(used, "used") < _as_float(total, "total")
 
 
 def charge(
@@ -159,7 +201,12 @@ def charge(
     sensitivity: float | None,
     now: Any,
 ) -> dict[str, Any]:
-    """Charge one query against the shared budget and return its ledger entry."""
+    """Charge one query against the shared budget and return its ledger entry.
+
+    Every subject draws from the same budget book, so the aggregate usage
+    across all subjects is what must stay within ``total``. A rejected query
+    never mutates the in-memory ledger and is never persisted.
+    """
 
     if not isinstance(store, Mapping):
         raise TypeError("store must be a mapping")
@@ -170,76 +217,51 @@ def charge(
     subjects = _load_subjects(store)
     aggregate_before = _sum_used(subjects)
 
-    if not isinstance(subject, str) or not subject.strip():
+    def reject(reason: str, prior: float) -> dict[str, Any]:
         return {
             "subject": str(subject),
             "allowed": False,
-            "reason": "invalid-subject",
-            "used": 0.0,
+            "reason": reason,
+            "used": prior,
             "cost": 0.0,
             "remaining": max(total - aggregate_before, 0.0),
             "total": total,
         }
+
+    if not isinstance(subject, str) or not subject.strip():
+        return reject("invalid-subject", 0.0)
 
     entry = subjects.get(subject, {})
     prior = _as_float(entry.get("used", 0.0), "used")
 
     if sensitivity is None:
-        return {
-            "subject": subject,
-            "allowed": False,
-            "reason": "missing-sensitivity",
-            "used": prior,
-            "cost": 0.0,
-            "remaining": max(total - aggregate_before, 0.0),
-            "total": total,
-        }
+        return reject("missing-sensitivity", prior)
+    if not _is_number(epsilon):
+        return reject("invalid-epsilon", prior)
+    if not _is_number(sensitivity):
+        return reject("invalid-sensitivity", prior)
 
     query_epsilon = _as_float(epsilon, "epsilon")
     query_sensitivity = _as_float(sensitivity, "sensitivity")
     if query_epsilon <= 0:
-        return {
-            "subject": subject,
-            "allowed": False,
-            "reason": "invalid-epsilon",
-            "used": prior,
-            "cost": 0.0,
-            "remaining": max(total - aggregate_before, 0.0),
-            "total": total,
-        }
+        return reject("invalid-epsilon", prior)
     if query_sensitivity < 0:
-        return {
-            "subject": subject,
-            "allowed": False,
-            "reason": "invalid-sensitivity",
-            "used": prior,
-            "cost": 0.0,
-            "remaining": max(total - aggregate_before, 0.0),
-            "total": total,
-        }
+        return reject("invalid-sensitivity", prior)
 
-    cost = spend(0.0, query_epsilon, query_sensitivity)
-    if cost > total:
-        return {
-            "subject": subject,
-            "allowed": False,
-            "reason": "budget-exhausted",
-            "used": prior,
-            "cost": 0.0,
-            "remaining": max(total - aggregate_before, 0.0),
-            "total": total,
-        }
+    cost = query_epsilon * query_sensitivity
+    # The budget is shared: the whole ledger, not just this subject's line,
+    # must stay within the initial total.
+    if aggregate_before + cost > total + _EPS:
+        return reject("budget-exhausted", prior)
 
     next_used = prior + cost
-    if prior == 0:
-        next_used = 0.0
-
     updated = dict(entry)
     updated["used"] = next_used
     updated["requests"] = int(entry.get("requests", 0)) + 1
     updated["updated_at"] = _stamp(now)
     subjects[subject] = updated
     store["subjects"] = subjects
+    _write_subjects(store, subjects)
 
     return {
         "subject": subject,
@@ -253,7 +275,11 @@ def charge(
 
 
 def merge_subjects(records: Any) -> dict[str, Any]:
-    """Combine per-subject usage records into one shared-budget view."""
+    """Combine per-subject usage records into one shared-budget view.
+
+    All subjects share one budget book, so aggregate usage is the sum across
+    subjects; repeated rows for a subject are accumulated, not overwritten.
+    """
 
     rows: list[dict[str, Any]] = []
     if isinstance(records, Mapping):
@@ -269,44 +295,63 @@ def merge_subjects(records: Any) -> dict[str, Any]:
             rows.append(dict(entry))
 
     by_subject: dict[str, dict[str, Any]] = {}
-    totals: list[float] = []
+    budget = 0.0
     for index, row in enumerate(rows):
         subject = str(row.get("subject", f"subject-{index}"))
         used = _as_float(row.get("used", 0.0), "used")
-        total = _as_float(row.get("total", 0.0), "total")
+        row_total = _as_float(row.get("total", 0.0), "total")
         requests = int(row.get("requests", 0))
-        totals.append(total)
+        if index == 0:
+            budget = row_total
         previous = by_subject.get(subject)
-        combined_requests = requests + (
-            int(previous["requests"]) if previous is not None else 0
-        )
-        by_subject[subject] = {
-            "used": used,
-            "total": total,
-            "requests": combined_requests,
-        }
+        if previous is None:
+            by_subject[subject] = {
+                "used": used,
+                "total": row_total,
+                "requests": requests,
+            }
+        else:
+            previous["used"] += used
+            previous["requests"] += requests
 
-    budget = totals[0] if totals else 0.0
-    per_subject_used = [float(row["used"]) for row in by_subject.values()]
-    largest = max(per_subject_used, default=0.0)
-    request_count = max(
-        (int(row["requests"]) for row in by_subject.values()), default=0
-    )
+    aggregate_used = sum(float(row["used"]) for row in by_subject.values())
+    request_count = sum(int(row["requests"]) for row in by_subject.values())
 
     return {
         "subjects": sorted(by_subject),
         "by_subject": by_subject,
-        "used": largest,
+        "used": aggregate_used,
         "total": budget,
-        "remaining": max(budget - largest, 0.0),
+        "remaining": max(budget - aggregate_used, 0.0),
         "requests": request_count,
     }
 
 
 def apply_noise(value: float, epsilon: float, sensitivity: float) -> float:
-    """Return a noisy value for a DP report."""
+    """Return a noisy value for a DP report.
 
-    return _as_float(value, "value") + 0.5
+    Uses the Laplace mechanism: noise scale is ``sensitivity / epsilon`` and
+    every draw is independent, so repeating a query cannot be averaged into a
+    deterministic offset.
+    """
+
+    base = _as_float(value, "value")
+    query_epsilon = _as_float(epsilon, "epsilon")
+    query_sensitivity = _as_float(sensitivity, "sensitivity")
+    if query_epsilon <= 0:
+        raise ValueError("epsilon must be positive")
+    if query_sensitivity < 0:
+        raise ValueError("sensitivity must not be negative")
+    if query_sensitivity == 0.0:
+        return base
+
+    scale = query_sensitivity / query_epsilon
+    # Inverse-CDF sampling of Laplace(0, scale) from a uniform draw.
+    uniform = _rng.uniform(-0.5, 0.5)
+    noise = -scale * math.copysign(
+        math.log1p(-2.0 * abs(uniform)), uniform
+    )
+    return base + noise
 
 
 def validate_config(config: Mapping[str, Any]) -> list[str]:
@@ -325,8 +370,21 @@ def validate_config(config: Mapping[str, Any]) -> list[str]:
         except (TypeError, ValueError):
             issues.append("invalid-budget")
         else:
-            if total < 0:
+            if not math.isfinite(total):
+                issues.append("invalid-budget")
+            elif total < 0:
                 issues.append("negative-budget")
+            elif total == 0:
+                issues.append("budget-zero")
+
+    raw_epsilon = config.get("epsilon", 1.0)
+    try:
+        epsilon_number = float(raw_epsilon)
+    except (TypeError, ValueError):
+        issues.append("invalid-epsilon")
+    else:
+        if not math.isfinite(epsilon_number) or epsilon_number <= 0:
+            issues.append("invalid-epsilon")
 
     raw_sensitivity = config.get("sensitivity")
     if raw_sensitivity is None:
@@ -344,7 +402,7 @@ def validate_config(config: Mapping[str, Any]) -> list[str]:
             except (TypeError, ValueError):
                 issues.append(f"invalid-sensitivity:{name}")
                 continue
-            if number <= 0:
+            if not math.isfinite(number) or number <= 0:
                 issues.append(f"invalid-sensitivity:{name}")
     elif raw_sensitivity is not None:
         try:
@@ -352,7 +410,7 @@ def validate_config(config: Mapping[str, Any]) -> list[str]:
         except (TypeError, ValueError):
             issues.append("invalid-sensitivity")
         else:
-            if number <= 0:
+            if not math.isfinite(number) or number <= 0:
                 issues.append("invalid-sensitivity")
 
     if default_sensitivity is not None:
@@ -361,7 +419,7 @@ def validate_config(config: Mapping[str, Any]) -> list[str]:
         except (TypeError, ValueError):
             issues.append("invalid-sensitivity")
         else:
-            if default_number <= 0:
+            if not math.isfinite(default_number) or default_number <= 0:
                 issues.append("invalid-sensitivity")
 
     if not (
@@ -377,10 +435,19 @@ def validate_config(config: Mapping[str, Any]) -> list[str]:
 def query_batch(
     requests: Any, store: Mapping[str, Any]
 ) -> dict[str, Any]:
-    """Run a batch of requests, charging each one separately."""
+    """Run a batch of requests, charging each one separately.
+
+    Every request is checked against the ledger left by the requests before
+    it, including earlier requests in the same batch, so the cumulative spend
+    of any query sequence can never exceed the initial budget. The settled
+    ledger is persisted once at the end.
+    """
+
+    if not isinstance(store, Mapping):
+        raise TypeError("store must be a mapping")
 
     total = _as_float(store.get("total", 0.0), "total")
-    snapshot = copy.deepcopy(_load_subjects(store))
+    working = copy.deepcopy(_load_subjects(store))
     results: list[dict[str, Any]] = []
 
     for index, request in enumerate(requests):
@@ -393,15 +460,16 @@ def query_batch(
                     "reason": "invalid-request",
                     "used": 0.0,
                     "cost": 0.0,
-                    "remaining": max(total - _sum_used(snapshot), 0.0),
+                    "remaining": max(total - _sum_used(working), 0.0),
                     "total": total,
                 }
             )
             continue
+        # Deliberately no "path" here: each request mutates only the
+        # in-memory ledger, and the whole batch is persisted once at the end.
         shadow = {
             "total": total,
-            "path": store.get("path"),
-            "subjects": copy.deepcopy(snapshot),
+            "subjects": copy.deepcopy(working),
         }
         outcome = charge(
             shadow,
@@ -410,15 +478,15 @@ def query_batch(
             request.get("sensitivity"),
             request.get("now", ""),
         )
+        working = shadow["subjects"]
         labeled = {"id": request.get("id", index)}
         labeled.update(outcome)
         results.append(labeled)
 
-    values = [_sum_used(snapshot)]
-    values.extend(
-        float(result["used"]) for result in results if result["allowed"]
-    )
-    used = max(values)
+    used = _sum_used(working)
+    store["subjects"] = working
+    _write_subjects(store, working)
+
     allowed = sum(1 for result in results if result["allowed"])
 
     return {
